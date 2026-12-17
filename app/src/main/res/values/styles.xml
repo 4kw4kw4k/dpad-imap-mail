@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Thème sombre assorti à Midori D-pad ; le mode clair est appliqué dans le code. -->
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101418</item>
+        <item name="android:colorAccent">#7AC74F</item>
+        <item name="android:textColorPrimary">#F2F5F0</item>
+        <item name="android:textColorSecondary">#9AA7B1</item>
+    </style>
+</resources>
