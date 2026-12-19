@@ -32,6 +32,14 @@ passe déplacé dans un écran How To, compatible tous fournisseurs IMAP/SMTP
 (préréglages Gmail, Outlook, Yahoo, iCloud, Orange, Free, SFR, La Poste,
 autodétection par domaine, réglages manuels serveurs/ports/SSL/STARTTLS).
 
+Version 1.2.1 : optimisations RAM/CPU/batterie sans changement d'interface.
+Contrôle périodique allégé (pas de réveil réseau hors ligne, STATUS seul
+sans SELECT ni LOGOUT, alarme 30 min non réarmée à chaque ouverture),
+littéral IMAP plafonné en mémoire (excédent lu et jeté), regex et
+formateurs de dates compilés une seule fois, SELECT sans STATUS quand le
+compte de non-lus n'est pas affiché, mode sombre mis en cache, écritures
+de cache hors thread principal, TCP_NODELAY.
+
 ## Licence
 
 MIT, voir `LICENSE`. Icônes PNG fournies en `.b64` (le connecteur de publication ne pousse que du texte) : décoder avec `base64 -d fichier.png.b64 > fichier.png`.

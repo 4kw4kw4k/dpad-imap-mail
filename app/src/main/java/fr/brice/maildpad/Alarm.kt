@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.app.Notification
 import kotlin.concurrent.thread
@@ -18,6 +20,15 @@ object MailAlarm {
     private const val INTERVAL_MS = 30L * 60L * 1000L
 
     fun schedule(ctx: Context) {
+        // Déjà programmée : ne pas réarmer, sinon chaque ouverture de
+        // l'application repousse le contrôle de 30 minutes et il peut
+        // ne jamais avoir lieu. Après redémarrage ou mise à jour,
+        // l'alarme n'existe plus et FLAG_NO_CREATE renvoie null.
+        val existing = PendingIntent.getBroadcast(
+            ctx, 1, Intent(ctx, MailAlarmReceiver::class.java),
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (existing != null) return
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pi = PendingIntent.getBroadcast(
             ctx, 1, Intent(ctx, MailAlarmReceiver::class.java),
@@ -34,14 +45,20 @@ object MailAlarm {
 class MailAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent?) {
         if (!Account.hasAccount(ctx)) return
+        // Hors ligne (mode avion, pas de réseau) : ne pas réveiller la
+        // radio ni attendre le délai de connexion de 20 s pour rien.
+        if (!hasNetwork(ctx)) return
         val pending = goAsync()
         thread {
             try {
                 val imap = ImapClient(Account.config(ctx), Account.password(ctx))
                 val unseen = try {
                     imap.connect()
-                    imap.selectInbox().second
-                } finally { imap.close() }
+                    // STATUS seul, sans SELECT ni LOGOUT : le minimum
+                    // d'allers-retours et de temps radio éveillé.
+                    imap.unseenInbox()
+                } finally { imap.closeSocketOnly() }
+                if (unseen < 0) return@thread
                 val prefs = ctx.getSharedPreferences("maildpad", Context.MODE_PRIVATE)
                 val previous = prefs.getInt("last_unseen", 0)
                 prefs.edit().putInt("last_unseen", unseen).apply()
@@ -51,6 +68,18 @@ class MailAlarmReceiver : BroadcastReceiver() {
             } finally {
                 pending.finish()
             }
+        }
+    }
+
+    private fun hasNetwork(ctx: Context): Boolean {
+        return try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true // en cas de doute, tenter la connexion comme avant
         }
     }
 

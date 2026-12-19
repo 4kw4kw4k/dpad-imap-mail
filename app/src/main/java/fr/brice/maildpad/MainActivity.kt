@@ -54,9 +54,10 @@ class MainActivity : Activity() {
 
     // Palette sombre Midori D-pad : fond #101418, panneau #1E262C,
     // accent #7AC74F, texte #F2F5F0, secondaire #9AA7B1.
+    private var darkModeCache: Boolean? = null
     private val darkMode: Boolean
-        get() = getSharedPreferences("maildpad", Context.MODE_PRIVATE)
-            .getBoolean("dark_mode", true)
+        get() = darkModeCache ?: getSharedPreferences("maildpad", Context.MODE_PRIVATE)
+            .getBoolean("dark_mode", true).also { darkModeCache = it }
 
     private val bg get() = if (darkMode) Color.rgb(16, 20, 24) else Color.WHITE
     private val panel get() = if (darkMode) Color.rgb(30, 38, 44) else Color.rgb(220, 235, 248)
@@ -118,7 +119,9 @@ class MainActivity : Activity() {
 
     private fun toggleTheme() {
         val prefs = getSharedPreferences("maildpad", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("dark_mode", !darkMode).apply()
+        val next = !darkMode
+        darkModeCache = next
+        prefs.edit().putBoolean("dark_mode", next).apply()
         applyThemeColors()
         toast(if (darkMode) "Mode sombre (Midori)" else "Mode clair")
         when (screen) {
@@ -437,7 +440,7 @@ class MainActivity : Activity() {
             val marker = if (f.name == currentFolder.name) "▶ " else "   "
             val unseen = if (f.unseen > 0) "  (${f.unseen} non lu${if (f.unseen > 1) "s" else ""})" else ""
             row.text = marker + f.display + unseen
-            row.setTypeface(null, if (f.unseen > 0 || f.name == currentFolder.name) Typeface.BOLD else Typeface.NORMAL)
+            row.typeface = if (f.unseen > 0 || f.name == currentFolder.name) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             row.setTextColor(if (f.unseen > 0) accent else textMain)
             row.setBackgroundColor(Color.TRANSPARENT)
             return row
@@ -502,11 +505,11 @@ class MainActivity : Activity() {
             val who = if (currentFolder.kind == "sent" || currentFolder.kind == "drafts")
                 "À : " + h.to.ifBlank { h.from } else h.from
             from.text = (if (h.seen) "" else "● ") + who + "   " + h.date
-            from.setTypeface(null, if (h.seen) Typeface.NORMAL else Typeface.BOLD)
+            from.typeface = if (h.seen) Typeface.DEFAULT else Typeface.DEFAULT_BOLD
             from.setTextColor(if (h.seen) textMuted else accent)
             from.maxLines = 1; from.ellipsize = android.text.TextUtils.TruncateAt.END
             subj.text = h.subject
-            subj.setTypeface(null, if (h.seen) Typeface.NORMAL else Typeface.BOLD)
+            subj.typeface = if (h.seen) Typeface.DEFAULT else Typeface.DEFAULT_BOLD
             subj.setTextColor(textMain)
             subj.maxLines = 1; subj.ellipsize = android.text.TextUtils.TruncateAt.END
             col.setBackgroundColor(Color.TRANSPARENT)
@@ -542,7 +545,7 @@ class MainActivity : Activity() {
         runAsync({
             val imap = connectImap()
             try {
-                imap.selectFolder(folderName)
+                imap.selectFolderOnly(folderName)
                 imap.fetchBodyText(h.uid)
             } finally { imap.close() }
         }, { text ->
@@ -650,6 +653,10 @@ class MainActivity : Activity() {
             busy = false
             if (folderName == currentFolder.name) {
                 totalExists = exists; unseenCount = unseen; headers = list
+                if (folderName == "INBOX") {
+                    getSharedPreferences("maildpad", Context.MODE_PRIVATE)
+                        .edit().putInt("last_unseen", unseen).apply()
+                }
                 loadedEndSeq = maxOf(1, exists - PAGE_SIZE + 1)
                 saveCachedHeaders()
                 folders = folders.map {
@@ -674,7 +681,7 @@ class MainActivity : Activity() {
         runAsync({
             val imap = connectImap()
             try {
-                imap.selectFolder(folderName)
+                imap.selectFolderOnly(folderName)
                 imap.fetchHeaders(end)
             } finally { imap.close() }
         }, { older ->
@@ -706,7 +713,7 @@ class MainActivity : Activity() {
         runAsync({
             val imap = connectImap()
             try {
-                imap.selectFolder(folderName)
+                imap.selectFolderOnly(folderName)
                 imap.moveToAny(h.uid, candidates)
             } finally { imap.close() }
         }, {
@@ -720,7 +727,7 @@ class MainActivity : Activity() {
         runAsync({
             val imap = connectImap()
             try {
-                imap.selectFolder(folderName)
+                imap.selectFolderOnly(folderName)
                 imap.deletePermanently(h.uid)
             } finally { imap.close() }
         }, {
@@ -745,7 +752,7 @@ class MainActivity : Activity() {
         runAsync({
             val imap = connectImap()
             try {
-                imap.selectFolder(folderName)
+                imap.selectFolderOnly(folderName)
                 imap.markSeen(h.uid, target)
             } finally { imap.close() }
         }, {
@@ -932,6 +939,18 @@ class MainActivity : Activity() {
     }
 
     // Caches locaux bornés : 30 en-têtes par boîte, liste des boîtes plafonnée.
+    // Écritures hors thread UI (avant : disque sur le thread principal),
+    // sérialisées pour ne jamais entrelacer deux écritures du même fichier.
+    private val cacheWriteLock = Any()
+
+    private fun writeCacheAsync(file: File, text: String) {
+        thread {
+            synchronized(cacheWriteLock) {
+                try { file.writeText(text) } catch (_: Exception) {}
+            }
+        }
+    }
+
     private fun clean(s: String) = s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
 
     private fun headersCacheFile(folderName: String): File {
@@ -952,7 +971,7 @@ class MainActivity : Activity() {
                     .append(clean(h.to)).append('\t')
                     .append(clean(h.toAddr)).append('\n')
             }
-            headersCacheFile(currentFolder.name).writeText(sb.toString())
+            writeCacheAsync(headersCacheFile(currentFolder.name), sb.toString())
         } catch (_: Exception) {}
     }
 
@@ -985,7 +1004,7 @@ class MainActivity : Activity() {
                     .append(f.kind).append('\t')
                     .append(f.unseen).append('\n')
             }
-            File(filesDir, "folders.tsv").writeText(sb.toString())
+            writeCacheAsync(File(filesDir, "folders.tsv"), sb.toString())
         } catch (_: Exception) {}
     }
 

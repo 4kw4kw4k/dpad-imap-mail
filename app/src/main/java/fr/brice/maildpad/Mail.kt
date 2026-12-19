@@ -38,12 +38,44 @@ data class MailFolder(
 class MailException(message: String) : Exception(message)
 
 private const val MAX_BODY_BYTES = 512 * 1024
+// Plafond mémoire d'un littéral IMAP : au-delà, l'excédent est lu et jeté
+// (le flux reste aligné) au lieu d'allouer un tableau géant qui peut tuer
+// le processus sur 1 Go de RAM si le serveur ignore la lecture partielle.
+private const val MAX_LITERAL_BYTES = MAX_BODY_BYTES + 64 * 1024
 const val PAGE_SIZE = 30
+
+// Regex compilées une seule fois (avant : recompilées à chaque ligne lue,
+// chaque en-tête et chaque partie MIME, coût CPU sensible sur QM215).
+private val LITERAL_RE = Regex("\\{(\\d+)\\}$")
+private val LIST_RE = Regex(
+    "^\\* LIST \\(([^)]*)\\) (?:\"((?:[^\"\\\\]|\\\\.)*)\"|NIL) " +
+        "(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(\\S+))$"
+)
+private val UNSEEN_RE = Regex("UNSEEN (\\d+)")
+private val EXISTS_RE = Regex("^\\* (\\d+) EXISTS")
+private val UID_RE = Regex("UID (\\d+)")
+private val BOUNDARY_RE = Regex("boundary=\"?([^\";]+)\"?")
+private val CHARSET_RE = Regex("charset=\"?([^\";]+)\"?")
+private val WHITESPACE_RE = Regex("\\s")
+private val SCRIPT_RE = Regex("(?is)<script.*?</script>")
+private val STYLE_RE = Regex("(?is)<style.*?</style>")
+private val BR_RE = Regex("(?i)<br\\s*/?>")
+private val BLOCK_END_RE = Regex("(?i)</(p|div|tr|li|h[1-6])>")
+private val TAG_RE = Regex("<[^>]+>")
+private val NUMERIC_ENTITY_RE = Regex("&#(\\d+);")
+private val SPACES_RE = Regex("[ \\t]+")
+private val BLANK_LINES_RE = Regex("\\n\\s*\\n\\s*\\n+")
+private val ADDR_RE = Regex("<([^>]+)>")
+private val ENCODED_WORD_RE = Regex("=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?=")
+private val ADJACENT_WORDS_RE = Regex("(\\?=)\\s+(=\\?)")
 
 private fun plainSocket(host: String, port: Int): Socket {
     val socket = Socket()
     socket.connect(InetSocketAddress(host, port), 20000)
     socket.soTimeout = 30000
+    // Petites commandes interactives : éviter le délai Nagle/ACK différé
+    // qui peut ajouter des dizaines de ms à chaque aller-retour IMAP/SMTP.
+    socket.tcpNoDelay = true
     return socket
 }
 
@@ -65,7 +97,7 @@ private class LineReader(private val input: InputStream) {
 
     /** Lit une ligne CRLF. Si elle se termine par {n}, lit le littéral et le renvoie à part. */
     fun readLineWithLiteral(): Pair<String, ByteArray?> {
-        val sb = StringBuilder()
+        val sb = StringBuilder(128)
         while (true) {
             val b = buf.read()
             if (b == -1) throw MailException("Connexion fermée par le serveur")
@@ -74,15 +106,27 @@ private class LineReader(private val input: InputStream) {
             if (sb.length > 16384) throw MailException("Réponse serveur trop longue")
         }
         val line = sb.toString()
-        val m = Regex("\\{(\\d+)\\}$").find(line)
+        val m = LITERAL_RE.find(line)
         if (m != null) {
-            val n = m.groupValues[1].toInt()
-            val data = ByteArray(n)
+            val n = m.groupValues[1].toLongOrNull()
+                ?: throw MailException("Littéral IMAP illisible")
+            val keep = minOf(n, MAX_LITERAL_BYTES.toLong()).toInt()
+            val data = ByteArray(keep)
             var read = 0
-            while (read < n) {
-                val r = buf.read(data, read, n - read)
+            while (read < keep) {
+                val r = buf.read(data, read, keep - read)
                 if (r == -1) throw MailException("Connexion fermée pendant un littéral")
                 read += r
+            }
+            // Excédent éventuel : lu et jeté par petits blocs, sans allocation.
+            var remaining = n - keep
+            if (remaining > 0) {
+                val scratch = ByteArray(8192)
+                while (remaining > 0) {
+                    val r = buf.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                    if (r == -1) throw MailException("Connexion fermée pendant un littéral")
+                    remaining -= r
+                }
             }
             return line to data
         }
@@ -119,6 +163,12 @@ class ImapClient(private val config: MailConfig, private val password: String) {
 
     fun close() {
         try { command("LOGOUT") } catch (_: Exception) {}
+        try { socket?.close() } catch (_: Exception) {}
+    }
+
+    /** Ferme sans LOGOUT : pour le contrôle périodique en arrière-plan,
+     *  où attendre la réponse ne sert à rien et garde la radio éveillée. */
+    fun closeSocketOnly() {
         try { socket?.close() } catch (_: Exception) {}
     }
 
@@ -162,10 +212,7 @@ class ImapClient(private val config: MailConfig, private val password: String) {
         val resp = command("LIST \"\" \"*\"")
         if (!resp.ok) throw MailException("Liste des boîtes refusée : ${resp.text}")
         val folders = ArrayList<MailFolder>()
-        val lineRe = Regex(
-            "^\\* LIST \\(([^)]*)\\) (?:\"((?:[^\"\\\\]|\\\\.)*)\"|NIL) " +
-                "(?:\"((?:[^\"\\\\]|\\\\.)*)\"|(\\S+))$"
-        )
+        val lineRe = LIST_RE
         for ((line, _) in resp.untagged) {
             val m = lineRe.find(line) ?: continue
             val flags = m.groupValues[1].lowercase()
@@ -229,17 +276,21 @@ class ImapClient(private val config: MailConfig, private val password: String) {
         return MailFolder(rawName, display, kind)
     }
 
-    private fun statusUnseen(name: String): Int {
+    fun statusUnseen(name: String): Int {
         return try {
             val resp = command("STATUS ${quote(name)} (UNSEEN)")
             if (!resp.ok) return -1
             for ((line, _) in resp.untagged) {
-                val m = Regex("UNSEEN (\\d+)").find(line)
+                val m = UNSEEN_RE.find(line)
                 if (m != null) return m.groupValues[1].toInt()
             }
             -1
         } catch (_: Exception) { -1 }
     }
+
+    /** Non-lus de la réception par STATUS seul, sans SELECT : un aller-retour
+     *  de moins pour le contrôle périodique toutes les 30 minutes. */
+    fun unseenInbox(): Int = statusUnseen("INBOX")
 
     /** Sélectionne un dossier : nombre total et non-lus, sans rien charger d'autre. */
     fun selectFolder(name: String): Pair<Int, Int> {
@@ -247,7 +298,7 @@ class ImapClient(private val config: MailConfig, private val password: String) {
         if (!resp.ok) throw MailException("Ouverture de la boîte refusée : ${resp.text}")
         var exists = 0
         for ((line, _) in resp.untagged) {
-            val m = Regex("^\\* (\\d+) EXISTS").find(line)
+            val m = EXISTS_RE.find(line)
             if (m != null) exists = m.groupValues[1].toInt()
         }
         val unseen = statusUnseen(name)
@@ -255,6 +306,13 @@ class ImapClient(private val config: MailConfig, private val password: String) {
     }
 
     fun selectInbox(): Pair<Int, Int> = selectFolder("INBOX")
+
+    /** SELECT sans le STATUS des non-lus, quand le compte n'est pas affiché
+     *  (ouverture d'un message, déplacement, suppression, chargement ancien). */
+    fun selectFolderOnly(name: String) {
+        val resp = command("SELECT ${quote(name)}")
+        if (!resp.ok) throw MailException("Ouverture de la boîte refusée : ${resp.text}")
+    }
 
     /** Un lot d'en-têtes : les [count] messages se terminant à [endSeq] (1 = plus ancien). */
     fun fetchHeaders(endSeq: Int, count: Int = PAGE_SIZE): List<MailHeader> {
@@ -269,7 +327,7 @@ class ImapClient(private val config: MailConfig, private val password: String) {
         var pendingSeen = false
         for ((line, literal) in resp.untagged) {
             if (line.contains("FETCH")) {
-                pendingUid = Regex("UID (\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                pendingUid = UID_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                 pendingSeen = line.contains("\\Seen")
             }
             if (literal != null && pendingUid > 0) {
@@ -393,7 +451,7 @@ object Mime {
 
     private fun findPart(headers: Map<String, String>, body: String, wanted: String): String? {
         val ctype = (headers["content-type"] ?: "text/plain").lowercase()
-        val boundary = Regex("boundary=\"?([^\";]+)\"?").find(ctype)?.groupValues?.get(1)
+        val boundary = BOUNDARY_RE.find(ctype)?.groupValues?.get(1)
         if (ctype.startsWith("multipart/") && boundary != null) {
             val parts = body.split("--$boundary")
             var found: String? = null
@@ -408,11 +466,11 @@ object Mime {
             return found
         }
         if (!ctype.startsWith(wanted)) return null
-        val charset = Regex("charset=\"?([^\";]+)\"?").find(ctype)?.groupValues?.get(1) ?: "utf-8"
+        val charset = CHARSET_RE.find(ctype)?.groupValues?.get(1) ?: "utf-8"
         val encoding = (headers["content-transfer-encoding"] ?: "").lowercase().trim()
         val bytes = when (encoding) {
             "base64" -> try {
-                Base64.decode(body.replace(Regex("\\s"), ""), Base64.DEFAULT)
+                Base64.decode(body.replace(WHITESPACE_RE, ""), Base64.DEFAULT)
             } catch (_: Exception) { body.toByteArray(Charsets.ISO_8859_1) }
             "quoted-printable" -> decodeQuotedPrintable(body)
             else -> body.toByteArray(Charsets.ISO_8859_1)
@@ -425,7 +483,8 @@ object Mime {
     }
 
     private fun decodeQuotedPrintable(s: String): ByteArray {
-        val out = ByteArrayOutputStream()
+        // Pré-dimensionné : évite les recopies par doublements successifs.
+        val out = ByteArrayOutputStream(s.length)
         var i = 0
         while (i < s.length) {
             val c = s[i]
@@ -444,18 +503,18 @@ object Mime {
 
     fun htmlToText(html: String): String {
         var t = html
-        t = t.replace(Regex("(?is)<script.*?</script>"), " ")
-        t = t.replace(Regex("(?is)<style.*?</style>"), " ")
-        t = t.replace(Regex("(?i)<br\\s*/?>"), "\n")
-        t = t.replace(Regex("(?i)</(p|div|tr|li|h[1-6])>"), "\n")
-        t = t.replace(Regex("<[^>]+>"), " ")
+        t = t.replace(SCRIPT_RE, " ")
+        t = t.replace(STYLE_RE, " ")
+        t = t.replace(BR_RE, "\n")
+        t = t.replace(BLOCK_END_RE, "\n")
+        t = t.replace(TAG_RE, " ")
         t = t.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
             .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-        t = t.replace(Regex("&#(\\d+);")) { m ->
+        t = t.replace(NUMERIC_ENTITY_RE) { m ->
             m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
         }
-        t = t.replace(Regex("[ \\t]+"), " ")
-        t = t.replace(Regex("\\n\\s*\\n\\s*\\n+"), "\n\n")
+        t = t.replace(SPACES_RE, " ")
+        t = t.replace(BLANK_LINES_RE, "\n\n")
         return t
     }
 }
@@ -479,7 +538,7 @@ fun parseHeaderFields(block: String): Map<String, String> {
 
 fun parseFrom(from: String): Pair<String, String> {
     val decoded = decodeWords(from)
-    val m = Regex("<([^>]+)>").find(decoded)
+    val m = ADDR_RE.find(decoded)
     val addr = m?.groupValues?.get(1)?.trim() ?: decoded.trim()
     var name = if (m != null) decoded.substring(0, m.range.first).trim().trim('"') else ""
     if (name == addr) name = ""
@@ -488,11 +547,10 @@ fun parseFrom(from: String): Pair<String, String> {
 
 /** Décode les encoded-words RFC 2047 (=?UTF-8?B?...?=). */
 fun decodeWords(s: String): String {
-    val regex = Regex("=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?=")
     var result = s
     // Les encoded-words adjacents séparés par un blanc se collent
-    result = result.replace(Regex("(\\?=)\\s+(=\\?)"), "$1$2")
-    return regex.replace(result) { m ->
+    result = result.replace(ADJACENT_WORDS_RE, "$1$2")
+    return ENCODED_WORD_RE.replace(result) { m ->
         val charset = m.groupValues[1]
         val enc = m.groupValues[2].uppercase()
         val data = m.groupValues[3]
@@ -500,7 +558,7 @@ fun decodeWords(s: String): String {
             val bytes = if (enc == "B") Base64.decode(data, Base64.DEFAULT)
             else {
                 val qp = data.replace('_', ' ')
-                val out = ByteArrayOutputStream()
+                val out = ByteArrayOutputStream(qp.length)
                 var i = 0
                 while (i < qp.length) {
                     if (qp[i] == '=' && i + 2 < qp.length) {
@@ -518,20 +576,33 @@ fun decodeWords(s: String): String {
     }
 }
 
-fun formatDate(rfc822: String): String {
-    if (rfc822.isBlank()) return ""
-    val patterns = listOf(
+// Formateurs créés une fois par thread : avant, jusqu'à 7 SimpleDateFormat
+// par en-tête, soit ~210 constructions pour un lot de 30 messages.
+private class DateFormatters {
+    val parsers = listOf(
         "EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz",
         "dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm Z"
-    )
-    for (p in patterns) {
+    ).map { SimpleDateFormat(it, Locale.US) }
+    val day = SimpleDateFormat("yyyyMMdd", Locale.FRANCE)
+    val time = SimpleDateFormat("HH:mm", Locale.FRANCE)
+    val dayTime = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE)
+}
+
+private val dateFormatters = ThreadLocal<DateFormatters>()
+
+fun formatDate(rfc822: String): String {
+    if (rfc822.isBlank()) return ""
+    var fmt = dateFormatters.get()
+    if (fmt == null) {
+        fmt = DateFormatters()
+        dateFormatters.set(fmt)
+    }
+    val trimmed = rfc822.trim()
+    for (parser in fmt.parsers) {
         try {
-            val d = SimpleDateFormat(p, Locale.US).parse(rfc822.trim()) ?: continue
-            val now = Date()
-            val sameDay = SimpleDateFormat("yyyyMMdd", Locale.FRANCE).format(d) ==
-                SimpleDateFormat("yyyyMMdd", Locale.FRANCE).format(now)
-            return if (sameDay) SimpleDateFormat("HH:mm", Locale.FRANCE).format(d)
-            else SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE).format(d)
+            val d = parser.parse(trimmed) ?: continue
+            val sameDay = fmt.day.format(d) == fmt.day.format(Date())
+            return if (sameDay) fmt.time.format(d) else fmt.dayTime.format(d)
         } catch (_: Exception) { /* essai suivant */ }
     }
     return rfc822.take(16)

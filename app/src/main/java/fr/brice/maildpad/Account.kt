@@ -19,24 +19,34 @@ data class MailConfig(
 )
 
 object Providers {
+    // Ensembles créés une fois : preset() est appelé à chaque config(),
+    // donc à chaque opération réseau.
+    private val GMAIL = setOf("gmail.com", "googlemail.com")
+    private val OUTLOOK = setOf(
+        "outlook.com", "hotmail.com", "hotmail.fr", "live.com", "live.fr", "msn.com"
+    )
+    private val ICLOUD = setOf("icloud.com", "me.com", "mac.com")
+    private val ORANGE = setOf("orange.fr", "wanadoo.fr")
+    private val SFR = setOf("sfr.fr", "neuf.fr", "numericable.fr")
+
     fun preset(email: String): MailConfig {
         val domain = email.substringAfter('@', "").lowercase().trim()
         fun c(i: String, ip: Int, isec: String, sm: String, sp: Int, ssec: String) =
             MailConfig(email, email, i, ip, isec, sm, sp, ssec)
         return when {
-            domain in listOf("gmail.com", "googlemail.com") ->
+            domain in GMAIL ->
                 c("imap.gmail.com", 993, "SSL", "smtp.gmail.com", 465, "SSL")
-            domain in listOf("outlook.com", "hotmail.com", "hotmail.fr", "live.com", "live.fr", "msn.com") ->
+            domain in OUTLOOK ->
                 c("outlook.office365.com", 993, "SSL", "smtp.office365.com", 587, "STARTTLS")
             domain.startsWith("yahoo.") ->
                 c("imap.mail.yahoo.com", 993, "SSL", "smtp.mail.yahoo.com", 465, "SSL")
-            domain in listOf("icloud.com", "me.com", "mac.com") ->
+            domain in ICLOUD ->
                 c("imap.mail.me.com", 993, "SSL", "smtp.mail.me.com", 587, "STARTTLS")
-            domain in listOf("orange.fr", "wanadoo.fr") ->
+            domain in ORANGE ->
                 c("imap.orange.fr", 993, "SSL", "smtp.orange.fr", 465, "SSL")
             domain == "free.fr" ->
                 c("imap.free.fr", 993, "SSL", "smtp.free.fr", 465, "SSL")
-            domain in listOf("sfr.fr", "neuf.fr", "numericable.fr") ->
+            domain in SFR ->
                 c("imap.sfr.fr", 993, "SSL", "smtp.sfr.fr", 465, "SSL")
             domain == "laposte.net" ->
                 c("imap.laposte.net", 993, "SSL", "smtp.laposte.net", 465, "SSL")
