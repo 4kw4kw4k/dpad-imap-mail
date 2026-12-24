@@ -1,5 +1,10 @@
 # Changelog Mail D-pad
 
+## 1.2.2 (23 décembre 2026)
+Application déclarée déplaçable sur carte SD (`android:installLocation="auto"`) :
+installation interne par défaut, déplacement manuel possible via
+Réglages > Applications > Stockage. Aucun autre changement.
+
 ## 1.2.1 (19 décembre 2026)
 Optimisations sûres RAM/CPU/batterie, interface inchangée
 (boutons en bas, cadre vert, icône legacy PNG).

@@ -39,7 +39,3 @@ littéral IMAP plafonné en mémoire (excédent lu et jeté), regex et
 formateurs de dates compilés une seule fois, SELECT sans STATUS quand le
 compte de non-lus n'est pas affiché, mode sombre mis en cache, écritures
 de cache hors thread principal, TCP_NODELAY.
-
-## Licence
-
-MIT, voir `LICENSE`. Icônes PNG fournies en `.b64` (le connecteur de publication ne pousse que du texte) : décoder avec `base64 -d fichier.png.b64 > fichier.png`.
