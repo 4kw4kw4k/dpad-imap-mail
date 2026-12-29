@@ -69,6 +69,12 @@ class MainActivity : Activity() {
     private val selBg get() = if (darkMode) Color.rgb(36, 51, 31) else Color.rgb(255, 248, 205)
     private val divider get() = if (darkMode) Color.rgb(44, 54, 62) else Color.rgb(200, 200, 200)
 
+    // Densité bornée (~480 dp de large) quel que soit le DPI Override
+    // système (120 ou 240 dpi) : même rendu physique, dialogues inclus.
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(UiDensity.wrap(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         root = LinearLayout(this).apply {

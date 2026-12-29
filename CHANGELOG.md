@@ -1,5 +1,13 @@
 # Changelog Mail D-pad
 
+## 1.2.3 (28 décembre 2026)
+Adaptation DPI, même principe que S60 Launcher v1.7.45 : densité
+effective recalculée depuis la largeur réelle en pixels pour environ
+480 dp de large, bornée 120–320 dpi, locale et fontScale conservés.
+Même rendu physique à DPI Override 120 ou 240 (540 px → 180 dpi
+effectifs), tous écrans et dialogues inclus. Aucun changement
+IMAP/SMTP, compte et réglages conservés, installable par-dessus.
+
 ## 1.2.2 (23 décembre 2026)
 Application déclarée déplaçable sur carte SD (`android:installLocation="auto"`) :
 installation interne par défaut, déplacement manuel possible via

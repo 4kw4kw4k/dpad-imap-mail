@@ -15,7 +15,7 @@ BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 APP="app/src/main"
 BUILD="build/manual"
-OUT="${1:-$HOME/workspace/mail-dpad/files/Mail-Dpad-1.2.2.apk}"
+OUT="${1:-$HOME/workspace/mail-dpad/files/Mail-Dpad-1.2.3.apk}"
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$(dirname "$OUT")"
@@ -29,8 +29,8 @@ echo "== Ressources (aapt2) =="
   --java "$BUILD/gen" \
   --min-sdk-version 29 \
   --target-sdk-version 34 \
-  --version-code 7 \
-  --version-name 1.2.2 \
+  --version-code 8 \
+  --version-name 1.2.3 \
   -A "$APP/assets" \
   "$BUILD/res.zip"
 
